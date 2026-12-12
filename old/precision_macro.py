@@ -5,6 +5,7 @@ Precision Timer Detector for Bee Swarm Simulator — Kairos-equivalent.
 
 import ctypes
 import ctypes.wintypes
+import math
 import os
 import sys
 import threading
@@ -177,7 +178,7 @@ def get_detection_region(sct):
 
 # ---------- Detector ----------
 class PrecisionDetector:
-    FULL_HEIGHT_PX = 38.0     # Kairos constant — F2 recalibrates
+    FULL_HEIGHT_PX = 38.0     # Kairos constant: fill height at 100%
     BIAS = 2.0
     SMOOTH_WINDOW = 6
     SMOOTH_TOLERANCE = 5
@@ -200,7 +201,6 @@ class PrecisionDetector:
             'raw': 0.0, 'val': 0.0, 'scale': 1.0,
             'max_fill_h': 0,
         }
-        self._calibrated = False
         self._lock_pos = None           # (x, y, scale) of the last icon
         self._last_seen_time = 0.0
         self._last_valid_percent = 0
@@ -223,18 +223,6 @@ class PrecisionDetector:
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=2.0)
-
-    def calibrate(self):
-        with self.lock:
-            fh = self._diag['fill_h']
-        if fh > 0:
-            self.FULL_HEIGHT_PX = float(fh)
-            self._calibrated = True
-            self._buffer.clear()
-            print(f"[calibrate] FULL_HEIGHT_PX = {self.FULL_HEIGHT_PX}")
-            return True
-        print("[calibrate] no fill detected")
-        return False
 
     def _search(self, gray, scales, offset=(0, 0), threshold=KEEP_SCORE,
                 levels=range(len(DRAIN_LEVELS))):
@@ -443,8 +431,7 @@ class PrecisionDetector:
                 self.last_beep = now
 
         if self.debug:
-            cal = f"CAL:{self.FULL_HEIGHT_PX:.0f}" if self._calibrated else f"FULL:{self.FULL_HEIGHT_PX:.0f}"
-            cv2.putText(frame, f"%:{percent}  raw:{raw_percent:.1f}  {cal}",
+            cv2.putText(frame, f"%:{percent}  raw:{raw_percent:.1f}",
                         (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             cv2.putText(frame, f"fill_top:{fill_top_rel}  fill_h:{fill_h}",
                         (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
@@ -502,6 +489,14 @@ class ItemUser:
                 and (slot not in self._last_used
                      or now - self._last_used[slot] >= cooldown)]
 
+    def remaining(self, now):
+        """[(slot, seconds until next use)] for the slots that are in use."""
+        if not self.enabled:
+            return []
+        last = dict(self._last_used)
+        return [(slot, max(0.0, cooldown - (now - last[slot])) if slot in last else 0.0)
+                for slot, cooldown in self.cooldowns.items() if cooldown > 0]
+
     def _loop(self):
         while not self._stop_event.wait(0.05):
             try:
@@ -522,16 +517,106 @@ class ItemUser:
                 time.sleep(0.5)
 
 
+# ---------- HUD ----------
+PRECISION_SECONDS = 60          # 100% on the buff = 60 s
+
+
+class Hud:
+    """Small always-on-top timer list. Drag it with the mouse to move it."""
+
+    def __init__(self, root):
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)          # no title bar
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.85)
+        # keep it below the buff bar, so it never covers the icon
+        self.win.geometry("+20+300")
+        self.label_box = tk.Frame(self.win, bg="#1e1e1e", padx=10, pady=6)
+        self.label_box.pack()
+        self.labels = []
+        self._seconds = None
+        self._updated = 0.0
+        self._drag = (0, 0)
+        self._bind_drag(self.label_box)
+        self._no_focus_done = False
+
+    def _bind_drag(self, widget):
+        widget.bind("<ButtonPress-1>", self._drag_start)
+        widget.bind("<B1-Motion>", self._drag_move)
+
+    def _drag_start(self, event):
+        self._drag = (event.x_root - self.win.winfo_x(),
+                      event.y_root - self.win.winfo_y())
+
+    def _drag_move(self, event):
+        self.win.geometry(f"+{event.x_root - self._drag[0]}+{event.y_root - self._drag[1]}")
+
+    def show(self):
+        user32 = ctypes.windll.user32
+        previous = user32.GetForegroundWindow()
+        self.win.update_idletasks()
+        if not self._no_focus_done:
+            # clicking or dragging the HUD must not take focus from Roblox
+            hwnd = user32.GetParent(self.win.winfo_id())
+            style = user32.GetWindowLongW(hwnd, -20)              # GWL_EXSTYLE
+            user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80)
+            self._no_focus_done = True
+        self._seconds = None
+        self.win.deiconify()
+        if previous:
+            user32.SetForegroundWindow(previous)
+
+    def hide(self):
+        self.win.withdraw()
+
+    def _smooth_seconds(self, percent, now):
+        """The bar moves in ~1.6 s steps; count down evenly in between."""
+        measured = percent * PRECISION_SECONDS / 100.0
+        if self._seconds is None:
+            self._seconds = measured
+        else:
+            expected = self._seconds - (now - self._updated)
+            self._seconds = min(max(expected, measured - 1.2), measured + 1.2)
+        self._updated = now
+        return max(0, min(PRECISION_SECONDS, math.ceil(self._seconds)))
+
+    def update(self, percent, active, warning_percent, items):
+        now = time.monotonic()
+        if active:
+            color = "#ff5555" if percent <= warning_percent else "#c78bff"
+            lines = [(f"Precision: {self._smooth_seconds(percent, now)}s", color)]
+        else:
+            self._seconds = None
+            lines = [("Precision: --", "#888888")]
+        for slot, left in items:
+            text = f"{math.ceil(left)}s" if left > 0 else "ready"
+            lines.append((f"Item {slot}: {text}", "#ffffff"))
+
+        while len(self.labels) < len(lines):
+            label = tk.Label(self.label_box, bg="#1e1e1e",
+                             font=("Segoe UI", 13, "bold"), anchor="w", width=13)
+            self._bind_drag(label)
+            self.labels.append(label)
+        for i, label in enumerate(self.labels):
+            if i < len(lines):
+                label.config(text=lines[i][0], fg=lines[i][1])
+                label.grid(row=i, column=0, sticky="w")
+            else:
+                label.grid_remove()
+
+
 # ---------- GUI ----------
 class MacroApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Precision Timer Macro")
-        self.root.geometry("340x380")
+        self.root.geometry("340x340")
         self.root.resizable(False, False)
 
         self.detector = PrecisionDetector()
         self.item_user = ItemUser()
+        self.hud = Hud(root)
 
         notebook = ttk.Notebook(root)
         notebook.pack(fill="both", expand=True, padx=6, pady=6)
@@ -555,11 +640,6 @@ class MacroApp:
         self.status_var = tk.StringVar(value="Idle")
         tk.Label(tab, textvariable=self.status_var, fg="blue").pack(pady=5)
 
-        self.calib_var = tk.StringVar(value="FULL_HEIGHT_PX: 38 (default)")
-        tk.Label(tab, textvariable=self.calib_var, fg="gray").pack()
-
-        ttk.Button(tab, text="Calibrate (F2)", command=self.calibrate).pack(pady=2)
-
         self._build_items_tab(items_tab)
 
         # below the tabs, so it is visible on both
@@ -567,7 +647,6 @@ class MacroApp:
         self.toggle_btn.pack(pady=(0, 8))
 
         keyboard.add_hotkey("F1", lambda: root.after(0, self.toggle))
-        keyboard.add_hotkey("F2", lambda: root.after(0, self.calibrate))
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._update_status()
 
@@ -607,16 +686,11 @@ class MacroApp:
     def _on_debug_toggle(self):
         self.detector.debug = self.debug_var.get()
 
-    def calibrate(self):
-        if self.detector.calibrate():
-            self.calib_var.set(f"FULL_HEIGHT_PX: {self.detector.FULL_HEIGHT_PX:.0f} (calibrated)")
-        else:
-            self.calib_var.set("Calibration failed — no fill detected")
-
     def toggle(self):
         if self.detector.running:
             self.detector.stop()
             self.item_user.stop()
+            self.hud.hide()
             self.toggle_btn.config(text="Start (F1)")
             self.status_var.set("Stopped")
         else:
@@ -624,6 +698,7 @@ class MacroApp:
             self.item_user.start()
             self.toggle_btn.config(text="Stop (F1)")
             self.status_var.set("Running…")
+            self.hud.show()
 
     def _update_status(self):
         if self.detector.running:
@@ -631,6 +706,8 @@ class MacroApp:
                 pct = self.detector.current_percent
                 active = self.detector.precision_active
             self.status_var.set(f"Precision: {pct}%" if active else "Searching…")
+            self.hud.update(pct, active, self.detector.warning_percent,
+                            self.item_user.remaining(time.monotonic()))
         self.root.after(200, self._update_status)
 
     def on_close(self):
