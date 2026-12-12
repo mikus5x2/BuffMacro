@@ -32,9 +32,26 @@ if not check_dpi_scaling():
     ctypes.windll.user32.MessageBoxW(0, "Requires 100% Windows scaling.", "Error", 0x10)
     sys.exit(1)
 
+# ---------- Asset paths ----------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_asset(name):
+    """Looks in assets/buffs and assets/buff next to the script."""
+    for folder in ("buffs", "buff"):
+        path = os.path.join(BASE_DIR, "assets", folder, name)
+        if os.path.isfile(path):
+            return path
+    return os.path.join(BASE_DIR, "assets", "buffs", name)
+
+
 # ---------- Template load ----------
-TEMPLATE_PATH = "precision_template.png"
-_raw = cv2.imread(TEMPLATE_PATH, cv2.IMREAD_UNCHANGED)
+TEMPLATE_PATH = find_asset("precision.png")
+try:
+    # imread can't open paths with non-English letters on Windows
+    _raw = cv2.imdecode(np.fromfile(TEMPLATE_PATH, np.uint8), cv2.IMREAD_UNCHANGED)
+except (OSError, cv2.error):
+    _raw = None
 if _raw is None:
     ctypes.windll.user32.MessageBoxW(0, f"Could not load '{TEMPLATE_PATH}'.", "Error", 0x10)
     sys.exit(1)
@@ -96,7 +113,7 @@ def _make_variants(scale):
 VARIANTS = {s: _make_variants(s) for s in SCALES}
 
 # ---------- Warning sound ----------
-SOUND_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Precision.mp3")
+SOUND_PATH = find_asset("Precision.mp3")
 SLOW_INTERVAL = 1.5      # seconds between sounds right at the warning %
 FAST_INTERVAL = 0.35     # seconds between sounds close to 0%
 SOUND_START_MS = 100     # skip the silence at the start of the file
@@ -437,43 +454,149 @@ class PrecisionDetector:
             if cv2.waitKey(1) & 0xFF == 27:
                 self.debug = False
 
+# ---------- Auto item user ----------
+ITEM_SLOTS = 7
+# scan codes of the number row 1-7 (not the numpad)
+SLOT_SCAN_CODES = {slot: slot + 1 for slot in range(1, ITEM_SLOTS + 1)}
+
+
+def roblox_is_focused():
+    user32 = ctypes.windll.user32
+    title = ctypes.create_unicode_buffer(64)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), title, 64)
+    return title.value == "Roblox"
+
+
+class ItemUser:
+    """Presses hotbar keys 1-7, each on its own cooldown.
+    First use is immediate; a cooldown of 0 means the slot is never used."""
+
+    def __init__(self):
+        self.enabled = False
+        self.cooldowns = {slot: 0.0 for slot in SLOT_SCAN_CODES}
+        self._last_used = {}
+        self._stop_event = threading.Event()
+        self._thread = None
+
+    def set_enabled(self, enabled):
+        if enabled and not self.enabled:
+            self._last_used = {}        # use everything right away again
+        self.enabled = enabled
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._last_used = {}
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    def _due(self, now):
+        return [slot for slot, cooldown in self.cooldowns.items()
+                if cooldown > 0
+                and (slot not in self._last_used
+                     or now - self._last_used[slot] >= cooldown)]
+
+    def _loop(self):
+        while not self._stop_event.wait(0.05):
+            try:
+                if not self.enabled:
+                    continue
+                for slot in self._due(time.monotonic()):
+                    # never type numbers into other programs
+                    if (self._stop_event.is_set() or not self.enabled
+                            or not roblox_is_focused()):
+                        break
+                    keyboard.press(SLOT_SCAN_CODES[slot])
+                    time.sleep(0.05)        # Roblox misses instant taps
+                    keyboard.release(SLOT_SCAN_CODES[slot])
+                    self._last_used[slot] = time.monotonic()
+                    time.sleep(0.1)         # gap between two items
+            except Exception as e:
+                print(f"Item user error: {e}")
+                time.sleep(0.5)
+
+
 # ---------- GUI ----------
 class MacroApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Precision Timer Macro")
-        self.root.geometry("340x300")
+        self.root.geometry("340x380")
         self.root.resizable(False, False)
 
         self.detector = PrecisionDetector()
+        self.item_user = ItemUser()
 
-        tk.Label(root, text="Warning at %:").pack(pady=(10, 0))
+        notebook = ttk.Notebook(root)
+        notebook.pack(fill="both", expand=True, padx=6, pady=6)
+        tab = ttk.Frame(notebook)
+        items_tab = ttk.Frame(notebook)
+        notebook.add(tab, text="Precision")
+        notebook.add(items_tab, text="Auto Items")
+
+        tk.Label(tab, text="Warning at %:").pack(pady=(10, 0))
         self.warn_var = tk.IntVar(value=20)
-        self.warn_slider = ttk.Scale(root, from_=10, to=90, orient="horizontal",
+        self.warn_slider = ttk.Scale(tab, from_=10, to=90, orient="horizontal",
                                      variable=self.warn_var, command=self._on_warn_change)
         self.warn_slider.pack(fill="x", padx=20)
-        self.warn_label = tk.Label(root, text="20%")
+        self.warn_label = tk.Label(tab, text="20%")
         self.warn_label.pack()
 
         self.debug_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(root, text="Debug view (OpenCV window)",
+        ttk.Checkbutton(tab, text="Debug view (OpenCV window)",
                         variable=self.debug_var, command=self._on_debug_toggle).pack(pady=5)
 
         self.status_var = tk.StringVar(value="Idle")
-        tk.Label(root, textvariable=self.status_var, fg="blue").pack(pady=5)
+        tk.Label(tab, textvariable=self.status_var, fg="blue").pack(pady=5)
 
         self.calib_var = tk.StringVar(value="FULL_HEIGHT_PX: 38 (default)")
-        tk.Label(root, textvariable=self.calib_var, fg="gray").pack()
+        tk.Label(tab, textvariable=self.calib_var, fg="gray").pack()
 
+        ttk.Button(tab, text="Calibrate (F2)", command=self.calibrate).pack(pady=2)
+
+        self._build_items_tab(items_tab)
+
+        # below the tabs, so it is visible on both
         self.toggle_btn = ttk.Button(root, text="Start (F1)", command=self.toggle)
-        self.toggle_btn.pack(pady=5)
-
-        ttk.Button(root, text="Calibrate (F2)", command=self.calibrate).pack(pady=2)
+        self.toggle_btn.pack(pady=(0, 8))
 
         keyboard.add_hotkey("F1", lambda: root.after(0, self.toggle))
         keyboard.add_hotkey("F2", lambda: root.after(0, self.calibrate))
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._update_status()
+
+    def _build_items_tab(self, tab):
+        self.items_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            tab, text="Enable item user", variable=self.items_var,
+            command=lambda: self.item_user.set_enabled(self.items_var.get()),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=20, pady=(12, 8))
+
+        self.cooldown_vars = []
+        for slot in range(1, ITEM_SLOTS + 1):
+            var = tk.StringVar(value="0")
+            var.trace_add("write", lambda *_, s=slot, v=var: self._on_cooldown(s, v))
+            tk.Label(tab, text=f"Slot {slot}").grid(row=slot, column=0, padx=(20, 8), pady=2)
+            ttk.Entry(tab, textvariable=var, width=8).grid(row=slot, column=1)
+            tk.Label(tab, text="seconds").grid(row=slot, column=2, padx=6, sticky="w")
+            self.cooldown_vars.append(var)
+
+        tk.Label(tab, text="0 = don't use. Works while the macro is started.",
+                 fg="gray").grid(row=ITEM_SLOTS + 1, column=0, columnspan=3, pady=8)
+
+    def _on_cooldown(self, slot, var):
+        try:
+            # accepts "15", "15s" and "1,5"
+            seconds = float(var.get().strip().lower().rstrip("s").replace(",", "."))
+        except ValueError:
+            seconds = 0.0
+        self.item_user.cooldowns[slot] = seconds if 0 < seconds < float("inf") else 0.0
 
     def _on_warn_change(self, val):
         v = int(float(val))
@@ -493,10 +616,12 @@ class MacroApp:
     def toggle(self):
         if self.detector.running:
             self.detector.stop()
+            self.item_user.stop()
             self.toggle_btn.config(text="Start (F1)")
             self.status_var.set("Stopped")
         else:
             self.detector.start()
+            self.item_user.start()
             self.toggle_btn.config(text="Stop (F1)")
             self.status_var.set("Running…")
 
@@ -510,6 +635,7 @@ class MacroApp:
 
     def on_close(self):
         self.detector.stop()
+        self.item_user.stop()
         keyboard.unhook_all()
         self.root.destroy()
 
