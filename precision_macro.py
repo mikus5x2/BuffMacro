@@ -4,6 +4,8 @@ Precision Timer Detector for Bee Swarm Simulator — Kairos-equivalent.
 """
 
 import ctypes
+import ctypes.wintypes
+import os
 import sys
 import threading
 import time
@@ -93,6 +95,59 @@ def _make_variants(scale):
 
 VARIANTS = {s: _make_variants(s) for s in SCALES}
 
+# ---------- Warning sound ----------
+SOUND_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Precision.mp3")
+SLOW_INTERVAL = 1.5      # seconds between sounds right at the warning %
+FAST_INTERVAL = 0.35     # seconds between sounds close to 0%
+SOUND_START_MS = 100     # skip the silence at the start of the file
+
+
+def warning_interval(percent, warning_percent):
+    """The closer to 0%, the shorter the pause between sounds."""
+    ratio = max(0.0, min(1.0, percent / max(1, warning_percent)))
+    return FAST_INTERVAL + ratio * (SLOW_INTERVAL - FAST_INTERVAL)
+
+
+class SoundPlayer:
+    """Plays Precision.mp3 with Windows' own player (no extra pip packages).
+    Has its own thread, so detection never waits for the sound."""
+
+    def __init__(self, path):
+        self.path = path
+        self._request = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def play(self):
+        self._request.set()
+
+    @staticmethod
+    def _mci(command):
+        return ctypes.windll.winmm.mciSendStringW(command, None, 0, None)
+
+    def _run(self):
+        # open and play must happen on the same thread
+        loaded = (os.path.isfile(self.path) and
+                  self._mci(f'open "{self.path}" type mpegvideo alias precision') == 0)
+        if loaded:
+            self._mci("set precision time format milliseconds")
+        else:
+            print(f"Could not load {self.path} - using a beep instead")
+        msg = ctypes.wintypes.MSG()
+        user32 = ctypes.windll.user32
+        while True:
+            # Windows expects the thread that owns the player to read messages
+            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            if not self._request.wait(0.02):
+                continue
+            self._request.clear()
+            # no "wait": a new request restarts the sound, so it can repeat fast
+            if not loaded or self._mci(
+                    f"play precision from {SOUND_START_MS}") != 0:
+                winsound.Beep(1000, 150)
+
+
 # ---------- Detection region ----------
 def get_detection_region(sct):
     primary = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
@@ -117,6 +172,7 @@ class PrecisionDetector:
         self._stop_event = threading.Event()
         self._thread = None
         self.last_beep = 0.0
+        self.sound = SoundPlayer(SOUND_PATH)
         self.current_percent = 0
         self.precision_active = False
         self.lock = threading.Lock()
@@ -364,10 +420,9 @@ class PrecisionDetector:
             self.precision_active = percent > 0    # stays on during the hold
 
         if self.precision_active and self.current_percent <= self.warning_percent:
-            if now - self.last_beep >= 1.0:
-                # own thread: Beep would otherwise pause the detection
-                threading.Thread(target=winsound.Beep, args=(1000, 150),
-                                 daemon=True).start()
+            gap = warning_interval(self.current_percent, self.warning_percent)
+            if now - self.last_beep >= gap:
+                self.sound.play()
                 self.last_beep = now
 
         if self.debug:
