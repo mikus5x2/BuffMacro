@@ -1,8 +1,6 @@
 # precision_macro.py
 """
-Precision Timer Detector for Bee Swarm Simulator.
-Precision buff % from the purple fill (Kairos-style), Scorching Star stack
-read with a tiny built-in digit matcher (no OCR engine, almost no CPU).
+Precision Timer Detector for Bee Swarm Simulator - OPTIMIZED
 """
 
 import ctypes
@@ -13,6 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import Counter
 from tkinter import ttk
 import winsound
 
@@ -40,6 +39,15 @@ if not check_dpi_scaling():
 # ---------- Asset paths ----------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+try:
+    import buff_detector as bd
+except (ImportError, SystemExit) as _exc:
+    ctypes.windll.user32.MessageBoxW(
+        0, f"Could not load buff_detector.py from:\n{BASE_DIR}\n\n{_exc}", "Error", 0x10)
+    sys.exit(1)
+
 
 def find_asset(name):
     """Looks in assets/buffs and assets/buff next to the script."""
@@ -53,7 +61,6 @@ def find_asset(name):
 # ---------- Template load ----------
 TEMPLATE_PATH = find_asset("precision.png")
 try:
-    # imread can't open paths with non-English letters on Windows
     _raw = cv2.imdecode(np.fromfile(TEMPLATE_PATH, np.uint8), cv2.IMREAD_UNCHANGED)
 except (OSError, cv2.error):
     _raw = None
@@ -69,8 +76,6 @@ elif _raw.ndim == 2:
 _h, _w = _raw.shape[:2]
 _hsv = cv2.cvtColor(_raw, cv2.COLOR_BGR2HSV)
 
-# Extract ONLY the dark hammer, ignoring the purple background.
-# Dark pixels have low V (brightness).
 dark_mask = cv2.inRange(_hsv, np.array([0, 0, 0]), np.array([180, 255, 80]))
 
 ys, xs = np.where(dark_mask > 0)
@@ -91,16 +96,16 @@ TEMPLATE = cv2.resize(
 TEMPLATE = cv2.cvtColor(TEMPLATE, cv2.COLOR_BGR2GRAY)
 TEMPLATE_H, TEMPLATE_W = TEMPLATE.shape
 
-# Matching uses only the TOP of the icon (the pickaxe head): the x2...x10 text
-# never covers it. The variants show it at different drain levels, so the icon
-# is still recognised while the purple goes down.
 HEAD_PART = 0.6
-DRAIN_LEVELS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.0)   # 0.0 = head empty
-ACQUIRE_SCORE = 0.80   # needed to find a NEW icon (lower if never found)
-KEEP_SCORE = 0.55      # needed to keep following it
-SCALES = [round(0.70 + 0.05 * i, 2) for i in range(13)]   # 0.95 -> 38 px icon
-FILL_MIN_V = 145       # fill is ~196 bright; the drained part is darker
-FULL_SEARCH_GAP = 0.3  # seconds between full-band searches while no icon
+# OPTIMIZATION: 4 representative drain levels instead of 8.
+# Levels 0.4 and 0.0 produce identical head templates (all dimmed),
+# and adjacent levels are close enough for lenient correlation.
+DRAIN_LEVELS = (1.0, 0.8, 0.6, 0.4)
+ACQUIRE_SCORE = 0.80
+KEEP_SCORE = 0.55
+SCALES = [round(0.70 + 0.05 * i, 2) for i in range(13)]
+FILL_MIN_V = 145
+FULL_SEARCH_GAP = 0.1
 
 
 def _make_variants(scale):
@@ -111,7 +116,7 @@ def _make_variants(scale):
     for level in DRAIN_LEVELS:
         v = tpl.astype(np.float32)
         cut = int(round(th * (1.0 - level)))
-        v[:cut] = v[:cut] * 0.45 + 19       # look of the empty (dim) part
+        v[:cut] = v[:cut] * 0.45 + 19
         heads.append(v[:int(th * HEAD_PART)].astype(np.uint8))
     return tw, th, heads
 
@@ -120,27 +125,34 @@ VARIANTS = {s: _make_variants(s) for s in SCALES}
 
 # ---------- Warning sound ----------
 SOUND_PATH = find_asset("Precision.mp3")
-SLOW_INTERVAL = 1.5      # seconds between sounds right at the warning %
-FAST_INTERVAL = 0.35     # seconds between sounds close to 0%
-SOUND_START_MS = 100     # skip the silence at the start of the file
+SLOW_INTERVAL = 1.5
+FAST_INTERVAL = 0.35
+SOUND_START_MS = 100
 
 
 def warning_interval(percent, warning_percent):
-    """The closer to 0%, the shorter the pause between sounds."""
     ratio = max(0.0, min(1.0, percent / max(1, warning_percent)))
     return FAST_INTERVAL + ratio * (SLOW_INTERVAL - FAST_INTERVAL)
 
 
 class SoundPlayer:
     """Plays Precision.mp3 with Windows' own player (no extra pip packages).
-    Has its own thread, so detection never waits for the sound."""
+    Has its own thread, so detection never waits for the sound.
+    Volume is 0..100 (percent) via MCI's setaudio, mute skips playback."""
 
     def __init__(self, path):
         self.path = path
+        self.volume = 100          # 0..100
+        self.enabled = True        # False = never play
         self._request = threading.Event()
+        self._pending_volume = None
         threading.Thread(target=self._run, daemon=True).start()
 
     def play(self):
+        if not self.enabled or self.volume <= 0:
+            return
+        # stash the volume that should be applied for this play
+        self._pending_volume = self.volume
         self._request.set()
 
     @staticmethod
@@ -148,7 +160,6 @@ class SoundPlayer:
         return ctypes.windll.winmm.mciSendStringW(command, None, 0, None)
 
     def _run(self):
-        # open and play must happen on the same thread
         loaded = (os.path.isfile(self.path) and
                   self._mci(f'open "{self.path}" type mpegvideo alias precision') == 0)
         if loaded:
@@ -158,19 +169,21 @@ class SoundPlayer:
         msg = ctypes.wintypes.MSG()
         user32 = ctypes.windll.user32
         while True:
-            # Windows expects the thread that owns the player to read messages
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
             if not self._request.wait(0.02):
                 continue
             self._request.clear()
-            # no "wait": a new request restarts the sound, so it can repeat fast
-            if not loaded or self._mci(
-                    f"play precision from {SOUND_START_MS}") != 0:
+            vol = self._pending_volume if self._pending_volume is not None else self.volume
+            # MCI volume scale: 0..1000
+            mci_vol = max(0, min(1000, int(vol * 10)))
+            if loaded:
+                self._mci(f"setaudio precision volume to {mci_vol}")
+                if self._mci(f"play precision from {SOUND_START_MS}") != 0:
+                    winsound.Beep(1000, 150)
+            else:
                 winsound.Beep(1000, 150)
-
-
 # ---------- Detection region ----------
 def get_detection_region(sct):
     primary = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
@@ -178,12 +191,13 @@ def get_detection_region(sct):
         "top": primary["top"],
         "left": primary["left"],
         "width": primary["width"],
-        "height": min(primary["height"], 150),  # HUD band
+        "height": min(primary["height"], 150),
     }
+
 
 # ---------- Detector ----------
 class PrecisionDetector:
-    FULL_HEIGHT_PX = 38.0     # Kairos constant: fill height at 100%
+    FULL_HEIGHT_PX = 38.0
     BIAS = 2.0
     SMOOTH_WINDOW = 6
     SMOOTH_TOLERANCE = 5
@@ -191,18 +205,20 @@ class PrecisionDetector:
     def __init__(self):
         self.warning_percent = 20
         self.debug = False
-        self.debug_frame = None         # shown by the GUI thread
+        self.debug_frame = None
         self.running = False
         self._stop_event = threading.Event()
         self._thread = None
         self.last_beep = 0.0
         self.sound = SoundPlayer(SOUND_PATH)
+        self.sound_enabled = True
+        self.sound_volume = 100 
         self.current_percent = 0
         self.precision_active = False
         self.lock = threading.Lock()
         self._buffer = []
         self._diag = {'max_fill_h': 0}
-        self._lock_pos = None           # (x, y, scale) of the last icon
+        self._lock_pos = None
         self._last_seen_time = 0.0
         self._last_valid_percent = 0
         self._next_full = 0.0
@@ -227,14 +243,27 @@ class PrecisionDetector:
         if self._thread:
             self._thread.join(timeout=2.0)
 
+    def set_sound_enabled(self, enabled):
+        self.sound_enabled = bool(enabled)
+        self.sound.enabled = self.sound_enabled
+
+    def set_sound_volume(self, percent):
+        # clamp to 0..100
+        v = max(0, min(100, int(round(percent))))
+        self.sound_volume = v
+        self.sound.volume = v
+
     def _search(self, gray, scales, offset=(0, 0), threshold=KEEP_SCORE,
-                levels=range(len(DRAIN_LEVELS))):
+                levels=None):
         """Best (score, x, y, scale) that also has purple at its bottom."""
+        if levels is None:
+            levels = range(len(DRAIN_LEVELS))
         hits = []
         for scale in scales:
             tw, th, heads = VARIANTS[scale]
             best = None
-            for head in (heads[i] for i in levels):
+            for li in levels:
+                head = heads[li]
                 if head.shape[0] > gray.shape[0] or tw > gray.shape[1]:
                     continue
                 res = cv2.matchTemplate(gray, head, cv2.TM_CCOEFF_NORMED)
@@ -247,28 +276,26 @@ class PrecisionDetector:
 
     def _has_purple_bottom(self, hsv, x, y, scale):
         tw, th, _ = VARIANTS[scale]
-        # left side only: the x2...x10 text never reaches the last rows there
         band = hsv[y + int(th * 0.85):y + th + 3, x:x + int(tw * 0.4)]
         if band.size == 0:
             return False
         lit = cv2.inRange(band, (125, 100, 80), (165, 255, 255)) > 0
         return (lit.mean(axis=1) >= 0.8).sum() >= 2
 
-    def _find_icon(self, frame, gray, now):
+    def _find_icon(self, gray, get_hsv, now):
         """Returns (score, x, y, scale) or None."""
-        hsv_cache = []
-
-        def get_hsv():                  # only converted when really needed
-            if not hsv_cache:
-                hsv_cache.append(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV))
-            return hsv_cache[0]
 
         def around(x, y, scale):
-            """Precise search in a small window around a known position."""
+            """Precise search in a small window around a known position.
+            OPTIMIZATION: only check 2 scales (locked + one adjacent)
+            instead of 3, and only 4 drain levels."""
             tw, th, _ = VARIANTS[scale]
             x0, y0 = max(0, x - 2 * tw), max(0, y - 8)
             window = gray[y0:y + th + 8, x0:x + 3 * tw]
-            near = [s for s in SCALES if abs(s - scale) <= 0.051]
+            idx = SCALES.index(scale)
+            near = [scale]
+            if idx + 1 < len(SCALES):
+                near.append(SCALES[idx + 1])
             for hit in self._search(window, near, (x0, y0)):
                 if self._has_purple_bottom(get_hsv(), *hit[1:]):
                     return hit
@@ -280,12 +307,10 @@ class PrecisionDetector:
             if hit:
                 return hit
 
-        # 2) Full search (first time, or the icon jumped). It is the expensive
-        #    part, so while there is no icon it only runs a few times a second.
+        # 2) Full search (throttled)
         if now < self._next_full:
             return None
-        rough = self._search(gray, SCALES[1::2], threshold=0.7,
-                             levels=(0, 2, 5, 7))
+        rough = self._search(gray, SCALES[1::2], threshold=0.7)
         for _, x, y, scale in rough[:3]:
             hit = around(x, y, scale)
             if hit and hit[0] >= ACQUIRE_SCORE:
@@ -294,7 +319,7 @@ class PrecisionDetector:
         return None
 
     def _loop(self):
-        with mss.MSS() as sct:
+        with mss.mss() as sct:
             region = get_detection_region(sct)
             while not self._stop_event.is_set():
                 try:
@@ -306,11 +331,22 @@ class PrecisionDetector:
 
     def _tick(self, sct, region):
         raw = np.array(sct.grab(region))
-        frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # OPTIMIZATION: single BGRA->GRAY conversion instead of
+        # BGRA->BGR then BGR->GRAY. BGR is only created if debug is on.
+        gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
+        frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR) if self.debug else None
+
+        # Lazy HSV: only convert when we actually need to check purple.
+        # cv2 has no BGRA2HSV, so go through BGR once and reuse it.
+        hsv_cache = [None]
+        def get_hsv():
+            if hsv_cache[0] is None:
+                bgr = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+                hsv_cache[0] = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            return hsv_cache[0]
 
         now = time.time()
-        hit = self._find_icon(frame, gray, now)
+        hit = self._find_icon(gray, get_hsv, now)
         found = hit is not None
         max_val, best_scale = 0.0, 1.0
         max_loc = (0, 0)
@@ -328,45 +364,35 @@ class PrecisionDetector:
         icon_w = cur_tw
 
         if found:
+            hsv = get_hsv()
             icon_x, icon_y = max_loc[0], max_loc[1]
             x0 = max(0, icon_x)
-            x1 = min(frame.shape[1], icon_x + cur_tw)
+            x1 = min(hsv.shape[1], icon_x + cur_tw)
             y0 = max(0, icon_y)
-            y1 = min(frame.shape[0], icon_y + cur_th + 3)
+            y1 = min(hsv.shape[0], icon_y + cur_th + 3)
 
             if x1 > x0 and y1 > y0:
-                icon_roi = frame[y0:y1, x0:x1]
-                hsv_roi = cv2.cvtColor(icon_roi, cv2.COLOR_BGR2HSV)
+                # Use the already-computed full-frame HSV, slice ROI directly
+                hsv_roi = hsv[y0:y1, x0:x1]
 
-                # Tighter purple bounds.
-                # S>=100 prevents dark grays/blues from matching.
-                # V>=FILL_MIN_V: on a black background the drained part is
-                # also purple (just dim), so brightness must tell them apart.
                 purple_lo = np.array([125, 100, FILL_MIN_V], dtype=np.uint8)
                 purple_hi = np.array([165, 255, 255], dtype=np.uint8)
                 purple_mask = cv2.inRange(hsv_roi, purple_lo, purple_hi)
-
-                # Clean up noise
                 purple_mask = cv2.morphologyEx(
                     purple_mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)
                 )
 
-                # Only look at the left/center where the fill lives.
-                # We ignore the rightmost 20% of the icon to avoid the "x2" text.
                 pad_right = int(icon_w * 0.2)
                 scan_mask = purple_mask[:, :icon_w - pad_right]
 
                 row_hits = (scan_mask > 0).sum(axis=1)
-                row_thresh = max(1, scan_mask.shape[1] // 6) # at least ~17% of width
+                row_thresh = max(1, scan_mask.shape[1] // 6)
                 lit_rows = np.where(row_hits >= row_thresh)[0]
 
                 if len(lit_rows) > 0:
                     fill_top_rel = int(lit_rows.min())
                     fill_bot_rel = int(lit_rows.max())
                     fill_h = fill_bot_rel - fill_top_rel + 1
-
-                    # from the real purple bottom, so a box that is a pixel
-                    # or two off does not change the reading
                     raw_percent = (fill_h / self.FULL_HEIGHT_PX) * 100.0 + self.BIAS
                     raw_percent = max(0.0, min(100.0, raw_percent))
 
@@ -374,7 +400,7 @@ class PrecisionDetector:
                     self._diag['max_fill_h'] = fill_h
 
                 if self.debug:
-                    vis_mask = np.zeros_like(icon_roi)
+                    vis_mask = np.zeros((y1 - y0, x1 - x0, 3), np.uint8)
                     vis_mask[:] = (0, 255, 0)
                     vis_mask = cv2.bitwise_and(vis_mask, vis_mask, mask=purple_mask)
                     frame[y0:y1, x0:x1] = cv2.addWeighted(
@@ -405,9 +431,6 @@ class PrecisionDetector:
             self._last_seen_time = now
 
         else:
-            # THE FIX FOR FAST CAMERA MOVES:
-            # If we lost the template, don't instantly drop to 0.
-            # Hold the last known percentage for up to 0.5 seconds.
             if now - self._last_seen_time < 0.5:
                 percent = self._last_valid_percent
             else:
@@ -416,7 +439,7 @@ class PrecisionDetector:
 
         with self.lock:
             self.current_percent = percent
-            self.precision_active = percent > 0    # stays on during the hold
+            self.precision_active = percent > 0
 
         if self.precision_active and self.current_percent <= self.warning_percent:
             gap = warning_interval(self.current_percent, self.warning_percent)
@@ -432,27 +455,24 @@ class PrecisionDetector:
             cv2.putText(frame, f"val:{max_val:.2f}  scale:{best_scale:.2f}  buf:{len(self._buffer)}",
                         (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
             self.debug_frame = frame
-
-
-# ---------- Scorching Star ----------
-STACK_MAX = 30
-COOLDOWN_SECONDS = 60
+# ---------- Scorching Star / XFlame ----------
+SCORCH_MAX = 30
+SCORCH_COOLDOWN = 60
+SCORCH_CROP = (0.22, 0.08, 0.78, 0.46)
+XFLAME_MAX = 25
+XFLAME_COOLDOWN = 20
+XFLAME_CROP = (0.23, 0.17, 0.73, 0.53)
+XFLAME_RESET_FROM = 20
 BOTTOM_HEIGHT = 150
-ICON_SCORE = 0.75                  # lower this if the icon is never found
+ICON_SCORE = 0.75
 ICON_WIDTHS = range(32, 43)
-SCAN_GAP = 0.3                     # seconds between searches while no icon
+SCAN_GAP = 0.3
 
 # ----- digit reader -----
-# Every glyph is cut out of the white-text mask, squeezed into a small grid
-# and compared with reference digits by correlation. That is a handful of
-# tiny dot products per frame: no OCR engine, no measurable CPU.
-#
-# Reference digits come from (1) your own pictures in assets/digits/ if you
-# have any (best accuracy), plus (2) bold Windows fonts rendered at startup.
-MIN_GLYPH_H = 5          # smaller white blobs are noise
-MIN_MATCH = 0.50         # correlation needed to trust a glyph (0..1)
+MIN_GLYPH_H = 5
+MIN_MATCH = 0.50
 CANON_W, CANON_H = 14, 20
-WHITE_MIN = 215          # text pixels are (almost) pure white
+WHITE_MIN = 215
 FONT_FILES = ("arialbd.ttf", "segoeuib.ttf", "verdanab.ttf",
               "tahomabd.ttf", "trebucbd.ttf", "calibrib.ttf")
 
@@ -469,7 +489,6 @@ def _tight(mask):
 
 
 def canon_vec(mask):
-    """Unit vector describing a tight glyph mask (0/255)."""
     h, w = mask.shape
     nh = CANON_H - 2
     nw = max(1, min(CANON_W - 2, int(round(w * nh / h))))
@@ -506,7 +525,7 @@ def _font_references():
                 glyph = _tight((np.array(img) > 127).astype(np.uint8) * 255)
                 if glyph is not None:
                     refs.append((d, canon_vec(glyph)))
-    if not refs:                        # no Pillow / fonts: OpenCV's own font
+    if not refs:
         for d in range(10):
             canvas = np.zeros((100, 100), np.uint8)
             cv2.putText(canvas, str(d), (15, 80), cv2.FONT_HERSHEY_DUPLEX, 3, 255, 9)
@@ -517,7 +536,6 @@ def _font_references():
 
 
 def _custom_references():
-    """assets/digits/7.png, 7_b.png ... = white digit on black, tight crop."""
     refs = []
     folder = os.path.join(BASE_DIR, "assets", "digits")
     if not os.path.isdir(folder):
@@ -544,8 +562,6 @@ REF_DIGITS = np.array([d for d, _ in _REFS])
 REF_MATRIX = np.stack([v for _, v in _REFS]).astype(np.float32)
 print(f"Digit reader: {len(_REFS)} reference glyphs loaded")
 
-LAST_GLYPHS = []         # [(mask, digit)] of the last read, for saving
-
 
 def classify_glyph(mask):
     scores = REF_MATRIX @ canon_vec(mask)
@@ -553,9 +569,9 @@ def classify_glyph(mask):
     return int(REF_DIGITS[i]), float(scores[i])
 
 
-def extract_glyphs(area):
-    """[(x, y, w, h, mask)] for each digit, left to right (max 2)."""
-    white = white_mask(area).astype(np.uint8)
+def extract_glyphs_from_white(white_bool):
+    """Extract digit glyphs from an already-computed white mask."""
+    white = white_bool.astype(np.uint8)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
     comps = [(int(s[0]), int(s[1]), int(s[2]), int(s[3]), i)
              for i, s in enumerate(stats) if i > 0
@@ -569,7 +585,6 @@ def extract_glyphs(area):
     for x, y, w, h, i in comps:
         glyphs.append((x, y, w, h, (labels[y:y + h, x:x + w] == i).astype(np.uint8) * 255))
 
-    # two digits that touch show up as one wide blob: cut it at the thinnest column
     if len(glyphs) == 1 and glyphs[0][2] >= 0.95 * glyphs[0][3]:
         x, y, w, h, m = glyphs[0]
         lo, hi = int(w * 0.35), int(w * 0.65) + 1
@@ -584,32 +599,52 @@ def extract_glyphs(area):
     return glyphs
 
 
-def read_number(area):
-    """Returns (number or None, boxes for the debug view)."""
-    global LAST_GLYPHS
+def extract_glyphs(area):
+    return extract_glyphs_from_white(white_mask(area))
+
+
+def read_number(area, stack_max, cache=None):
+    """Returns (number or None, boxes, [(mask, digit)]).
+    OPTIMIZATION: optional cache keyed on the white-mask bytes.
+    When the icon is stationary and the digit hasn't changed, this
+    returns instantly without re-running connected components or
+    classification."""
     if area is None or area.size == 0:
-        LAST_GLYPHS = []
-        return None, []
+        return None, [], []
+
+    white = white_mask(area)
+
+    # Cache hit: white pattern is byte-identical to last time
+    if cache is not None:
+        key = white.tobytes()
+        if cache.get('key') == key:
+            return cache['result']
+    else:
+        key = None
 
     boxes, digits, saved = [], [], []
-    for x, y, w, h, mask in extract_glyphs(area):
+    for x, y, w, h, mask in extract_glyphs_from_white(white):
         digit, score = classify_glyph(mask)
         ok = score >= MIN_MATCH
         digits.append(digit if ok else None)
         boxes.append((x, y, w, h, digit if ok else None, score))
         saved.append((mask, digit if ok else None))
-    LAST_GLYPHS = saved
 
     if not digits or None in digits:
-        return None, boxes
-    if len(digits) == 2 and digits[0] == 0:         # "05" is not a number
-        return None, boxes
-    value = int("".join(str(d) for d in digits))
-    return (value if value <= STACK_MAX else None), boxes
+        result = (None, boxes, saved)
+    elif len(digits) == 2 and digits[0] == 0:
+        result = (None, boxes, saved)
+    else:
+        value = int("".join(str(d) for d in digits))
+        result = (value if value <= stack_max else None, boxes, saved)
+
+    if cache is not None:
+        cache['key'] = key
+        cache['result'] = result
+    return result
 
 
-def make_star_templates(path):
-    """Only the star in the middle: the number and the outer ring change."""
+def make_icon_templates(path, crop):
     try:
         icon = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
     except (OSError, cv2.error):
@@ -620,14 +655,12 @@ def make_star_templates(path):
     for width in ICON_WIDTHS:
         scale = width / icon.shape[1]
         img = cv2.resize(icon, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        x0, y0 = round(width * 0.22), round(width * 0.08)
-        star = img[y0:round(width * 0.46), x0:round(width * 0.78)]
-        templates.append((width, x0, y0, star))
+        x0, y0, x1, y1 = (round(width * part) for part in crop)
+        templates.append((width, x0, y0, img[y0:y1, x0:x1]))
     return templates
 
 
 def bottom_region(sct):
-    """Bottom 150 px of the Roblox window, or of the main screen."""
     mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
     left, top, width, height = mon["left"], mon["top"], mon["width"], mon["height"]
     user32 = ctypes.windll.user32
@@ -642,16 +675,24 @@ def bottom_region(sct):
             "width": width, "height": BOTTOM_HEIGHT}
 
 
-class ScorchDetector:
-    def __init__(self, path):
+class StackDetector:
+    def __init__(self, name, path, crop, stack_max, cooldown, color, reset_from=None):
+        self.name = name
         self.path = path
-        self.templates = make_star_templates(path)
+        self.stack_max = stack_max
+        self.cooldown = cooldown
+        self.color = color
+        self.reset_from = reset_from
+        self.templates = make_icon_templates(path, crop)
+        self.last_glyphs = []
         self.enabled = False
         self.debug = False
-        self.debug_frame = None         # shown by the GUI thread
-        self.last_raw = None            # untouched capture, for saving
+        self.debug_frame = None
+        self.last_raw = None
         self._stop_event = threading.Event()
         self._thread = None
+        # OPTIMIZATION: digit cache per detector
+        self._digit_cache = {'key': None, 'result': None}
         self._reset()
 
     def _reset(self):
@@ -659,13 +700,14 @@ class ScorchDetector:
         self.cooldown_until = 0.0
         self._candidate = None
         self._seen = 0.0
-        self._best = None               # template of the icon being tracked
-        self._pos = None                # (x, y) of the tracked icon
-        self._next_scan = 0.0           # throttle for the full search
+        self._best = None
+        self._pos = None
+        self._next_scan = 0.0
 
     def start(self):
         self.stop()
         self._reset()
+        self._digit_cache = {'key': None, 'result': None}
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -686,8 +728,6 @@ class ScorchDetector:
         return score, loc[0] - x0 + origin[0], loc[1] - y0 + origin[1]
 
     def find(self, frame, now):
-        """Returns (score, x, y, width) of the best match, even a weak one."""
-        # 1) track: small window around where the icon was
         if self._best and self._pos:
             w = self._best[0]
             wx = max(0, self._pos[0] - 60)
@@ -698,7 +738,6 @@ class ScorchDetector:
                 return score, x, y, w
             self._best = None
 
-        # 2) lost: scan a few times a second; coarse (every 2nd width), then refine
         if now < self._next_scan:
             return 0.0, 0, 0, ICON_WIDTHS[0]
         score, x, y, idx = max(
@@ -720,22 +759,31 @@ class ScorchDetector:
         score, x, y, w = self.find(frame, now)
         number, boxes, area, origin = None, [], None, (0, 0)
         if score >= ICON_SCORE:
-            # the number sits in the lower right part of the icon
             origin = (max(0, x + int(w * 0.2)), max(0, y + int(w * 0.35)))
             area = frame[origin[1]:y + w + 6, origin[0]:x + w + 5]
-            number, boxes = read_number(area)
+            # OPTIMIZATION: pass cache to read_number
+            number, boxes, self.last_glyphs = read_number(
+                area, self.stack_max, self._digit_cache)
 
         if now >= self.cooldown_until:
             if number is None:
-                if now - self._seen > 1.5:      # short misses keep the last number
+                if now - self._seen > 1.5:
                     self.value = None
             else:
                 self._seen = now
-                if number == STACK_MAX:
-                    self.cooldown_until = now + COOLDOWN_SECONDS
+                # OPTIMIZATION: accept immediately when the read is
+                # high-confidence, first display, or confirmed.
+                min_score = min((b[5] for b in boxes if b[4] is not None), default=0.0)
+                strong = min_score >= 0.85
+                first = self.value is None
+                confirmed = number == self._candidate
+                wrapped = (confirmed and number == 0 and self.reset_from is not None
+                           and self.value is not None and self.value >= self.reset_from)
+                if number == self.stack_max or wrapped:
+                    self.cooldown_until = now + self.cooldown
                     self.value = self._candidate = None
                 else:
-                    if number == self._candidate:   # two equal reads in a row
+                    if strong or confirmed or first:
                         self.value = number
                     self._candidate = number
 
@@ -778,22 +826,21 @@ class ScorchDetector:
         return np.vstack([view, panel])
 
     def save_pictures(self):
-        for name, img in (("scorch_capture.png", self.last_raw),
-                          ("scorch_debug.png", self.debug_frame)):
+        prefix = self.name.lower().replace(" ", "_")
+        for name, img in ((f"{prefix}_capture.png", self.last_raw),
+                          (f"{prefix}_debug.png", self.debug_frame)):
             if img is not None:
                 cv2.imencode(".png", img)[1].tofile(os.path.join(BASE_DIR, name))
-        # the digits it just looked at: rename good ones to 0.png ... 9.png and
-        # put them in assets/digits/ to make the reader match your game exactly
         folder = os.path.join(BASE_DIR, "assets", "digits_dump")
         os.makedirs(folder, exist_ok=True)
         stamp = int(time.time())
-        for i, (mask, digit) in enumerate(list(LAST_GLYPHS)):
+        for i, (mask, digit) in enumerate(list(self.last_glyphs)):
             cv2.imencode(".png", mask)[1].tofile(
-                os.path.join(folder, f"glyph_{stamp}_{i}_read{digit}.png"))
-        print(f"Saved scorch pictures in {BASE_DIR}")
+                os.path.join(folder, f"glyph_{prefix}_{stamp}_{i}_read{digit}.png"))
+        print(f"Saved {self.name} pictures in {BASE_DIR}")
 
     def _loop(self):
-        with mss.MSS() as sct:
+        with mss.mss() as sct:
             while not self._stop_event.wait(0.05):
                 try:
                     if (self.enabled or self.debug) and self.templates:
@@ -802,21 +849,114 @@ class ScorchDetector:
                         self.last_raw = frame
                         self.process(frame, time.monotonic())
                 except Exception as e:
-                    print(f"Scorch detection error: {e}")
+                    print(f"{self.name} detection error: {e}")
                     time.sleep(0.5)
 
     def hud_line(self):
         left = self.cooldown_until - time.monotonic()
         if left > 0:
-            return f"Scorching Star: {math.ceil(left)}s", "#ff9933"
+            return f"{self.name}: {math.ceil(left)}s", "#ff9933"
         if self.value is None:
-            return "Scorching Star: --", "#888888"
-        return f"Scorching Star: {self.value}", "#ffd24d"
+            return f"{self.name}: --", "#888888"
+        return f"{self.name}: {self.value}", self.color
+
+
+# ---------- Gummy Ball ----------
+GUMMY_SCAN_INTERVAL = 0.1
+GUMMY_FULL_GAP = 0.3
+GUMMY_HOLD = 1.0
+GUMMY_READS = 5
+
+
+class GummyDetector:
+    def __init__(self):
+        self.enabled = False
+        self._variants = bd.make_template_variants(bd.load_template())
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._reset()
+
+    def _reset(self):
+        self.value = None
+        self._reads = []
+        self._last_hit = None
+        self._seen = 0.0
+        self._next_full = 0.0
+
+    def start(self):
+        self.stop()
+        self._reset()
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    def _tick(self, sct, region, now):
+        shot = np.asarray(sct.grab(region))
+        frame = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+        scan_h = min(bd.SEARCH_HEIGHT, region["height"])
+
+        best = None
+        if self._last_hit:
+            best = bd.find_near(frame, self._variants, self._last_hit, scan_h)
+        if ((best is None or best["score"] < bd.MATCH_THRESHOLD)
+                and now >= self._next_full):
+            candidates = bd.find_candidates(frame, self._variants, scan_limit_y=scan_h)
+            best = candidates[0] if candidates else None
+            if best is None or best["score"] < bd.MATCH_THRESHOLD:
+                self._next_full = now + GUMMY_FULL_GAP
+
+        if best is not None and best["score"] >= bd.MATCH_THRESHOLD:
+            self._last_hit = best
+            self._seen = now
+            count = bd.read_stack_count(frame, best)
+            if count is not None:
+                self._reads.append(count)
+                del self._reads[:-GUMMY_READS]
+                tally = Counter(self._reads)
+                top = max(tally.values())
+                self.value = next(c for c in reversed(self._reads) if tally[c] == top)
+        else:
+            self._last_hit = None
+            if now - self._seen > GUMMY_HOLD:
+                self.value = None
+                self._reads.clear()
+
+    def _loop(self):
+        with mss.mss() as sct:
+            mon = sct.monitors[bd.MONITOR_INDEX] if bd.MONITOR_INDEX < len(sct.monitors) \
+                else sct.monitors[0]
+            region = {
+                "left": mon["left"],
+                "top": mon["top"],
+                "width": mon["width"],
+                "height": min(mon["height"], bd.SEARCH_HEIGHT + bd.CAPTURE_EXTRA_HEIGHT),
+            }
+            while not self._stop_event.is_set():
+                started = time.monotonic()
+                try:
+                    if self.enabled:
+                        self._tick(sct, region, started)
+                    elif self.value is not None:
+                        self._reset()
+                except Exception as e:
+                    print(f"Gummy detection error: {e}")
+                    time.sleep(0.5)
+                self._stop_event.wait(
+                    max(0.0, GUMMY_SCAN_INTERVAL - (time.monotonic() - started)))
+
+    def hud_line(self):
+        if self.value is None:
+            return "Gummy Ball: --", "#888888"
+        return f"Gummy Ball: {self.value}x", "#ff8ad8"
 
 
 # ---------- Auto item user ----------
 ITEM_SLOTS = 7
-# scan codes of the number row 1-7 (not the numpad)
 SLOT_SCAN_CODES = {slot: slot + 1 for slot in range(1, ITEM_SLOTS + 1)}
 
 
@@ -828,9 +968,6 @@ def roblox_is_focused():
 
 
 class ItemUser:
-    """Presses hotbar keys 1-7, each on its own cooldown.
-    First use is immediate; a cooldown of 0 means the slot is never used."""
-
     def __init__(self):
         self.enabled = False
         self.cooldowns = {slot: 0.0 for slot in SLOT_SCAN_CODES}
@@ -840,7 +977,7 @@ class ItemUser:
 
     def set_enabled(self, enabled):
         if enabled and not self.enabled:
-            self._last_used = {}        # use everything right away again
+            self._last_used = {}
         self.enabled = enabled
 
     def start(self):
@@ -863,7 +1000,6 @@ class ItemUser:
                      or now - self._last_used[slot] >= cooldown)]
 
     def remaining(self, now):
-        """[(slot, seconds until next use)] for the slots that are in use."""
         if not self.enabled:
             return []
         last = dict(self._last_used)
@@ -876,34 +1012,30 @@ class ItemUser:
                 if not self.enabled:
                     continue
                 for slot in self._due(time.monotonic()):
-                    # never type numbers into other programs
                     if (self._stop_event.is_set() or not self.enabled
                             or not roblox_is_focused()):
                         break
                     keyboard.press(SLOT_SCAN_CODES[slot])
-                    time.sleep(0.05)        # Roblox misses instant taps
+                    time.sleep(0.05)
                     keyboard.release(SLOT_SCAN_CODES[slot])
                     self._last_used[slot] = time.monotonic()
-                    time.sleep(0.1)         # gap between two items
+                    time.sleep(0.1)
             except Exception as e:
                 print(f"Item user error: {e}")
                 time.sleep(0.5)
 
 
 # ---------- HUD ----------
-PRECISION_SECONDS = 60          # 100% on the buff = 60 s
+PRECISION_SECONDS = 60
 
 
 class Hud:
-    """Small always-on-top timer list. Drag it with the mouse to move it."""
-
     def __init__(self, root):
         self.win = tk.Toplevel(root)
         self.win.withdraw()
-        self.win.overrideredirect(True)          # no title bar
+        self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.85)
-        # keep it below the buff bar, so it never covers the icon
         self.win.geometry("+20+300")
         self.label_box = tk.Frame(self.win, bg="#1e1e1e", padx=10, pady=6)
         self.label_box.pack()
@@ -930,9 +1062,8 @@ class Hud:
         previous = user32.GetForegroundWindow()
         self.win.update_idletasks()
         if not self._no_focus_done:
-            # clicking or dragging the HUD must not take focus from Roblox
             hwnd = user32.GetParent(self.win.winfo_id())
-            style = user32.GetWindowLongW(hwnd, -20)              # GWL_EXSTYLE
+            style = user32.GetWindowLongW(hwnd, -20)
             user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80)
             self._no_focus_done = True
         self._seconds = None
@@ -944,7 +1075,6 @@ class Hud:
         self.win.withdraw()
 
     def _smooth_seconds(self, percent, now):
-        """The bar moves in ~1.6 s steps; count down evenly in between."""
         measured = percent * PRECISION_SECONDS / 100.0
         if self._seconds is None:
             self._seconds = measured
@@ -954,7 +1084,7 @@ class Hud:
         self._updated = now
         return max(0, min(PRECISION_SECONDS, math.ceil(self._seconds)))
 
-    def update(self, percent, active, warning_percent, items, scorch=None):
+    def update(self, percent, active, warning_percent, items, extra=()):
         now = time.monotonic()
         if active:
             color = "#ff5555" if percent <= warning_percent else "#c78bff"
@@ -962,8 +1092,7 @@ class Hud:
         else:
             self._seconds = None
             lines = [("Precision: --", "#888888")]
-        if scorch:
-            lines.append(scorch)
+        lines.extend(extra)
         for slot, left in items:
             text = f"{math.ceil(left)}s" if left > 0 else "ready"
             lines.append((f"Item {slot}: {text}", "#ffffff"))
@@ -986,11 +1115,17 @@ class MacroApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Precision Timer Macro")
-        self.root.geometry("340x340")
+        self.root.geometry("380x340")
         self.root.resizable(False, False)
 
         self.detector = PrecisionDetector()
-        self.scorch = ScorchDetector(find_asset("scorching_star.png"))
+        self.scorch = StackDetector(
+            "Scorching Star", find_asset("scorching_star.png"), SCORCH_CROP,
+            SCORCH_MAX, SCORCH_COOLDOWN, "#ffd24d")
+        self.xflame = StackDetector(
+            "XFlame", find_asset("xflame.png"), XFLAME_CROP,
+            XFLAME_MAX, XFLAME_COOLDOWN, "#d4ff3d", reset_from=XFLAME_RESET_FROM)
+        self.gummy = GummyDetector()
         self.item_user = ItemUser()
         self.hud = Hud(root)
         self._debug_windows = set()
@@ -1000,9 +1135,13 @@ class MacroApp:
         tab = ttk.Frame(notebook)
         items_tab = ttk.Frame(notebook)
         scorch_tab = ttk.Frame(notebook)
+        gummy_tab = ttk.Frame(notebook)
         notebook.add(tab, text="Precision")
         notebook.add(items_tab, text="Auto Items")
-        notebook.add(scorch_tab, text="Scorching Star")
+        notebook.add(scorch_tab, text="Scorching")
+        notebook.add(gummy_tab, text="Gummy Ball")
+        xflame_tab = ttk.Frame(notebook)
+        notebook.add(xflame_tab, text="XFlame")
 
         tk.Label(tab, text="Warning at %:").pack(pady=(10, 0))
         self.warn_var = tk.IntVar(value=20)
@@ -1019,10 +1158,33 @@ class MacroApp:
         self.status_var = tk.StringVar(value="Idle")
         tk.Label(tab, textvariable=self.status_var, fg="blue").pack(pady=5)
 
-        self._build_items_tab(items_tab)
-        self._build_scorch_tab(scorch_tab)
+         # ---- Sound controls ----
+        sound_frame = ttk.LabelFrame(tab, text="Warning sound")
+        sound_frame.pack(fill="x", padx=20, pady=(4, 4))
 
-        # below the tabs, so it is visible on all of them
+        self.sound_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(sound_frame, text="Enable warning sound",
+                        variable=self.sound_var,
+                        command=self._on_sound_toggle).pack(anchor="w", padx=6, pady=(4, 0))
+
+        vol_row = ttk.Frame(sound_frame)
+        vol_row.pack(fill="x", padx=6, pady=(2, 6))
+        tk.Label(vol_row, text="Volume:").pack(side="left")
+        self.volume_var = tk.IntVar(value=100)
+        self.volume_slider = ttk.Scale(
+            vol_row, from_=0, to=100, orient="horizontal",
+            variable=self.volume_var, command=self._on_volume_change)
+        self.volume_slider.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.volume_label = tk.Label(vol_row, text="100%", width=5, anchor="e")
+        self.volume_label.pack(side="left")
+
+        self._build_items_tab(items_tab)
+        self.scorch_var, self.scorch_debug_var = self._build_stack_tab(
+            scorch_tab, self.scorch)
+        self.xflame_var, self.xflame_debug_var = self._build_stack_tab(
+            xflame_tab, self.xflame)
+        self._build_gummy_tab(gummy_tab)
+
         self.toggle_btn = ttk.Button(root, text="Start (F1)", command=self.toggle)
         self.toggle_btn.pack(pady=(0, 8))
 
@@ -1050,26 +1212,38 @@ class MacroApp:
         tk.Label(tab, text="0 = don't use. Works while the macro is started.",
                  fg="gray").grid(row=ITEM_SLOTS + 1, column=0, columnspan=3, pady=8)
 
-    def _build_scorch_tab(self, tab):
-        self.scorch_var = tk.BooleanVar(value=False)
-        self.scorch_debug_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tab, text="Scorching Star", variable=self.scorch_var,
-                        command=self._on_scorch).pack(anchor="w", padx=20, pady=(12, 4))
-        ttk.Checkbutton(tab, text="Debug view (OpenCV window)",
-                        variable=self.scorch_debug_var,
-                        command=self._on_scorch).pack(anchor="w", padx=20)
+    def _build_stack_tab(self, tab, detector):
+        enabled = tk.BooleanVar(value=False)
+        debug = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tab, text=detector.name, variable=enabled,
+                        command=self._on_stacks).pack(anchor="w", padx=20, pady=(12, 4))
+        ttk.Checkbutton(tab, text="Debug view (OpenCV window)", variable=debug,
+                        command=self._on_stacks).pack(anchor="w", padx=20)
         tk.Label(tab, text="Works while the macro is started.", fg="gray").pack(pady=8)
-        if not self.scorch.templates:
-            tk.Label(tab, text=f"Missing:\n{self.scorch.path}", fg="red",
+        if not detector.templates:
+            tk.Label(tab, text=f"Missing:\n{detector.path}", fg="red",
                      wraplength=290).pack(padx=10)
+        return enabled, debug
 
-    def _on_scorch(self):
+    def _build_gummy_tab(self, tab):
+        self.gummy_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tab, text="Gummy Ball stack counter", variable=self.gummy_var,
+                        command=self._on_gummy).pack(anchor="w", padx=20, pady=(12, 4))
+        tk.Label(tab, text="Shows the x### stack count in the HUD.\n"
+                           "Works while the macro is started.",
+                 fg="gray", justify="left").pack(anchor="w", padx=20, pady=8)
+
+    def _on_gummy(self):
+        self.gummy.enabled = self.gummy_var.get()
+
+    def _on_stacks(self):
         self.scorch.enabled = self.scorch_var.get()
         self.scorch.debug = self.scorch_debug_var.get()
+        self.xflame.enabled = self.xflame_var.get()
+        self.xflame.debug = self.xflame_debug_var.get()
 
     def _on_cooldown(self, slot, var):
         try:
-            # accepts "15", "15s" and "1,5"
             seconds = float(var.get().strip().lower().rstrip("s").replace(",", "."))
         except ValueError:
             seconds = 0.0
@@ -1084,10 +1258,19 @@ class MacroApp:
     def _on_debug_toggle(self):
         self.detector.debug = self.debug_var.get()
 
+    def _on_sound_toggle(self):
+        self.detector.set_sound_enabled(self.sound_var.get())
+
+    def _on_volume_change(self, val):
+        v = int(float(val))
+        self.volume_var.set(v)
+        self.volume_label.config(text=f"{v}%")
+        self.detector.set_sound_volume(v)
+
     def _update_debug(self):
-        """Both OpenCV windows are handled by this one thread."""
         for name, source in (("Precision Debug", self.detector),
-                             ("Scorch Debug", self.scorch)):
+                             ("Scorch Debug", self.scorch),
+                             ("XFlame Debug", self.xflame)):
             if source.debug and source.debug_frame is not None:
                 cv2.imshow(name, source.debug_frame)
                 self._debug_windows.add(name)
@@ -1098,18 +1281,23 @@ class MacroApp:
         if self._debug_windows:
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("s"), ord("S")):
-                self.scorch.save_pictures()
-            elif key == 27:             # Esc closes both
+                for detector in (self.scorch, self.xflame):
+                    if detector.debug:
+                        detector.save_pictures()
+            elif key == 27:
                 self.debug_var.set(False)
                 self.scorch_debug_var.set(False)
+                self.xflame_debug_var.set(False)
                 self._on_debug_toggle()
-                self._on_scorch()
+                self._on_stacks()
         self.root.after(100, self._update_debug)
 
     def toggle(self):
         if self.detector.running:
             self.detector.stop()
             self.scorch.stop()
+            self.xflame.stop()
+            self.gummy.stop()
             self.item_user.stop()
             self.hud.hide()
             self.toggle_btn.config(text="Start (F1)")
@@ -1117,6 +1305,8 @@ class MacroApp:
         else:
             self.detector.start()
             self.scorch.start()
+            self.xflame.start()
+            self.gummy.start()
             self.item_user.start()
             self.toggle_btn.config(text="Stop (F1)")
             self.status_var.set("Running…")
@@ -1128,14 +1318,22 @@ class MacroApp:
                 pct = self.detector.current_percent
                 active = self.detector.precision_active
             self.status_var.set(f"Precision: {pct}%" if active else "Searching…")
+            extra = []
+            if self.scorch.enabled:
+                extra.append(self.scorch.hud_line())
+            if self.xflame.enabled:
+                extra.append(self.xflame.hud_line())
+            if self.gummy.enabled:
+                extra.append(self.gummy.hud_line())
             self.hud.update(pct, active, self.detector.warning_percent,
-                            self.item_user.remaining(time.monotonic()),
-                            self.scorch.hud_line() if self.scorch.enabled else None)
+                            self.item_user.remaining(time.monotonic()), extra)
         self.root.after(200, self._update_status)
 
     def on_close(self):
         self.detector.stop()
         self.scorch.stop()
+        self.xflame.stop()
+        self.gummy.stop()
         self.item_user.stop()
         keyboard.unhook_all()
         cv2.destroyAllWindows()
